@@ -26,15 +26,9 @@
 
 #include "DeviceDoorLock.h"
 
-using chip::app::DataModel::List;
-using chip::app::DataModel::Nullable;
-using chip::app::DataModel::NullNullable;
-
-DeviceDoorLock::DeviceDoorLock(const char* device_name, uint32_t feature_map) :
+DeviceDoorLock::DeviceDoorLock(const char* device_name) :
   Device(device_name),
-  lock_state(lock_state_t::UNLOCKED),
-  credential_changed_cb(nullptr),
-  door_lock_cluster_feature_map(feature_map)
+  lock_state(lock_state_t::UNLOCKED)
 {
   this->SetDeviceType(device_type_t::kDeviceType_DoorLock);
 }
@@ -57,270 +51,86 @@ void DeviceDoorLock::SetLockState(DeviceDoorLock::lock_state_t state)
 }
 
 bool DeviceDoorLock::SetLockState(DeviceDoorLock::lock_state_t state,
-                                  OperationSourceEnum opSource,
-                                  const Nullable<uint16_t>& userIndex,
-                                  const Nullable<List<const CredentialStructType> >& credentials)
+                                  OperationSourceEnum op_source,
+                                  const chip::app::DataModel::Nullable<uint16_t>& user_index,
+                                  const chip::app::DataModel::Nullable<chip::app::DataModel::List<const CredentialStructType> >& credentials,
+                                  const chip::app::DataModel::Nullable<chip::FabricIndex>& fabric_index,
+                                  const chip::app::DataModel::Nullable<chip::NodeId>& node_id)
 {
+  bool changed = this->lock_state != state;
   this->SetLockState(state);
+  // Always report LockState for an operation, even if it did not change: controllers (e.g. Home Assistant)
+  // optimistically show 'locking'/'unlocking' and wait for a LockState report to settle their state.
+  if (!changed) {
+    this->HandleDoorLockDeviceStatusChanged(kChanged_LockState);
+  }
   return DoorLockServer::Instance().SetLockState(this->endpoint_id,
                                                  static_cast<DlLockState>(state),
-                                                 opSource, userIndex, credentials);
+                                                 op_source,
+                                                 user_index,
+                                                 credentials,
+                                                 fabric_index,
+                                                 node_id);
 }
 
-bool DeviceDoorLock::ValidatePIN(const chip::ByteSpan& pin, uint16_t& outUserIndex, uint16_t& outCredentialIndex)
+bool DeviceDoorLock::FindPinCredential(const chip::ByteSpan& pin, uint16_t& out_user_index, uint16_t& out_credential_index)
 {
-  if (!this->HasFeature(Feature::kPinCredential)) {
-    return false;
-  }
-  for (uint16_t i = 0; i < kMaxPinCredentials; i++) {
-    CredentialSlot& slot = this->pin_credentials[i];
-    if (!slot.occupied) {
-      continue;
-    }
-    if ((slot.dataLength == pin.size()) && (memcmp(slot.data, pin.data(), pin.size()) == 0)) {
-      outCredentialIndex = i + 1;
-      outUserIndex = this->FindUserForCredential(CredentialTypeEnum::kPin, outCredentialIndex);
-      return true;
-    }
-  }
+  (void)pin;
+  (void)out_user_index;
+  (void)out_credential_index;
   return false;
 }
 
-DeviceDoorLock::CredentialSlot* DeviceDoorLock::GetCredentialSlot(CredentialTypeEnum type, uint16_t index)
+bool DeviceDoorLock::GetUser(uint16_t user_index, EmberAfPluginDoorLockUserInfo& user)
 {
-  if (index == 0) {
-    return nullptr; // Programming PIN (index 0) is not supported by this implementation
-  }
-  if (type == CredentialTypeEnum::kPin) {
-    if (!this->HasFeature(Feature::kPinCredential)) {
-      return nullptr;
-    }
-    return (index <= kMaxPinCredentials) ? &this->pin_credentials[index - 1] : nullptr;
-  }
-  if (type == CredentialTypeEnum::kRfid) {
-    if (!this->HasFeature(Feature::kRfidCredential)) {
-      return nullptr;
-    }
-    return (index <= kMaxRfidCredentials) ? &this->rfid_credentials[index - 1] : nullptr;
-  }
-  return nullptr;
+  (void)user_index;
+  (void)user;
+  return false;
 }
 
-uint16_t DeviceDoorLock::FindUserForCredential(CredentialTypeEnum type, uint16_t credentialIndex)
+bool DeviceDoorLock::SetUser(uint16_t user_index, chip::FabricIndex creator, chip::FabricIndex modifier,
+                             const chip::CharSpan& user_name, uint32_t unique_id, UserStatusEnum user_status,
+                             UserTypeEnum user_type, CredentialRuleEnum credential_rule,
+                             const CredentialStructType* credentials, size_t total_credentials)
 {
-  for (uint16_t i = 0; i < kMaxUsers; i++) {
-    UserSlot& slot = this->users[i];
-    if (!slot.occupied) {
-      continue;
-    }
-    for (uint8_t c = 0; c < slot.totalCredentials; c++) {
-      if ((slot.credentials[c].credentialType == type) && (slot.credentials[c].credentialIndex == credentialIndex)) {
-        return i + 1;
-      }
-    }
-  }
-  return 0;
+  (void)user_index;
+  (void)creator;
+  (void)modifier;
+  (void)user_name;
+  (void)unique_id;
+  (void)user_status;
+  (void)user_type;
+  (void)credential_rule;
+  (void)credentials;
+  (void)total_credentials;
+  return false;
 }
 
-bool DeviceDoorLock::GetUser(uint16_t userIndex, EmberAfPluginDoorLockUserInfo& user)
+bool DeviceDoorLock::GetCredential(uint16_t credential_index, CredentialTypeEnum credential_type,
+                                   EmberAfPluginDoorLockCredentialInfo& credential)
 {
-  if (!this->HasFeature(Feature::kUser)) {
-    return false;
-  }
-  if ((userIndex == 0) || (userIndex > kMaxUsers)) {
-    return false;
-  }
-  UserSlot& slot = this->users[userIndex - 1];
-
-  if (!slot.occupied) {
-    user.userStatus = UserStatusEnum::kAvailable;
-    return true;
-  }
-
-  user.userName = chip::CharSpan(slot.name, slot.nameLength);
-  user.credentials = chip::Span<const CredentialStructType>(slot.credentials, slot.totalCredentials);
-  user.userUniqueId = slot.uniqueId;
-  user.userStatus = slot.status;
-  user.userType = slot.type;
-  user.credentialRule = slot.credentialRule;
-  user.creationSource = (slot.createdBy != chip::kUndefinedFabricIndex) ? DlAssetSource::kMatterIM : DlAssetSource::kUnspecified;
-  user.createdBy = slot.createdBy;
-  user.modificationSource = (slot.lastModifiedBy != chip::kUndefinedFabricIndex) ? DlAssetSource::kMatterIM : DlAssetSource::kUnspecified;
-  user.lastModifiedBy = slot.lastModifiedBy;
-  return true;
+  (void)credential_index;
+  (void)credential_type;
+  (void)credential;
+  return false;
 }
 
-bool DeviceDoorLock::SetUser(uint16_t userIndex, chip::FabricIndex creator, chip::FabricIndex modifier,
-                             const chip::CharSpan& userName, uint32_t uniqueId, UserStatusEnum userStatus,
-                             UserTypeEnum userType, CredentialRuleEnum credentialRule,
-                             const CredentialStructType* credentials, size_t totalCredentials)
+bool DeviceDoorLock::SetCredential(uint16_t credential_index, chip::FabricIndex creator, chip::FabricIndex modifier,
+                                   DlCredentialStatus credential_status, CredentialTypeEnum credential_type,
+                                   const chip::ByteSpan& credential_data)
 {
-  if (!this->HasFeature(Feature::kUser)) {
-    return false;
-  }
-  if ((userIndex == 0) || (userIndex > kMaxUsers)) {
-    return false;
-  }
-  UserSlot& slot = this->users[userIndex - 1];
-
-  if (userStatus == UserStatusEnum::kAvailable) {
-    slot = UserSlot();
-    CallDeviceChangeCallback();
-    return true;
-  }
-
-  slot.occupied = true;
-  size_t nameLength = userName.size();
-  if (nameLength > kMaxUserNameLength) {
-    nameLength = kMaxUserNameLength;
-  }
-  memcpy(slot.name, userName.data(), nameLength);
-  slot.name[nameLength] = '\0';
-  slot.nameLength = static_cast<uint8_t>(nameLength);
-  slot.uniqueId = uniqueId;
-  slot.status = userStatus;
-  slot.type = userType;
-  slot.credentialRule = credentialRule;
-
-  slot.totalCredentials = 0;
-  if (credentials != nullptr) {
-    size_t count = totalCredentials;
-    if (count > kMaxCredentialsPerUser) {
-      count = kMaxCredentialsPerUser;
-    }
-    for (size_t i = 0; i < count; i++) {
-      slot.credentials[i] = credentials[i];
-    }
-    slot.totalCredentials = static_cast<uint8_t>(count);
-  }
-  slot.createdBy = creator;
-  slot.lastModifiedBy = modifier;
-
-  CallDeviceChangeCallback();
-  return true;
-}
-
-bool DeviceDoorLock::GetCredential(uint16_t credentialIndex, CredentialTypeEnum credentialType, EmberAfPluginDoorLockCredentialInfo& credential)
-{
-  CredentialSlot* slot = this->GetCredentialSlot(credentialType, credentialIndex);
-  if (slot == nullptr) {
-    return false;
-  }
-
-  credential.credentialType = credentialType;
-  if (!slot->occupied) {
-    credential.status = DlCredentialStatus::kAvailable;
-    return true;
-  }
-
-  credential.status = DlCredentialStatus::kOccupied;
-  credential.credentialData = chip::ByteSpan(slot->data, slot->dataLength);
-  credential.creationSource = (slot->createdBy != chip::kUndefinedFabricIndex) ? DlAssetSource::kMatterIM : DlAssetSource::kUnspecified;
-  credential.createdBy = slot->createdBy;
-  credential.modificationSource = (slot->lastModifiedBy != chip::kUndefinedFabricIndex) ? DlAssetSource::kMatterIM : DlAssetSource::kUnspecified;
-  credential.lastModifiedBy = slot->lastModifiedBy;
-  return true;
-}
-
-bool DeviceDoorLock::SetCredential(uint16_t credentialIndex, chip::FabricIndex creator, chip::FabricIndex modifier,
-                                   DlCredentialStatus credentialStatus, CredentialTypeEnum credentialType,
-                                   const chip::ByteSpan& credentialData)
-{
-  CredentialSlot* slot = this->GetCredentialSlot(credentialType, credentialIndex);
-  if (slot == nullptr) {
-    return false;
-  }
-
-  if (credentialStatus == DlCredentialStatus::kAvailable) {
-    *slot = CredentialSlot();
-    if (this->credential_changed_cb) {
-      this->credential_changed_cb(credentialType, credentialIndex);
-    }
-    CallDeviceChangeCallback();
-    return true;
-  }
-
-  size_t dataLength = credentialData.size();
-  if (dataLength > kMaxCredentialDataLength) {
-    dataLength = kMaxCredentialDataLength;
-  }
-  slot->occupied = true;
-  memcpy(slot->data, credentialData.data(), dataLength);
-  slot->dataLength = static_cast<uint8_t>(dataLength);
-  slot->createdBy = creator;
-  slot->lastModifiedBy = modifier;
-
-  if (this->credential_changed_cb) {
-    this->credential_changed_cb(credentialType, credentialIndex);
-  }
-  CallDeviceChangeCallback();
-  return true;
-}
-
-bool DeviceDoorLock::SetLocalCredential(CredentialTypeEnum type, uint16_t index, const uint8_t* data, uint8_t len)
-{
-  if (data == nullptr) {
-    return false;
-  }
-  return this->SetCredential(index, chip::kUndefinedFabricIndex, chip::kUndefinedFabricIndex,
-                             DlCredentialStatus::kOccupied, type, chip::ByteSpan(data, len));
-}
-
-bool DeviceDoorLock::ClearLocalCredential(CredentialTypeEnum type, uint16_t index)
-{
-  return this->SetCredential(index, chip::kUndefinedFabricIndex, chip::kUndefinedFabricIndex,
-                             DlCredentialStatus::kAvailable, type, chip::ByteSpan());
-}
-
-bool DeviceDoorLock::ReportCredentialUnlock(CredentialTypeEnum type, uint16_t index)
-{
-  CredentialSlot* slot = this->GetCredentialSlot(type, index);
-  if ((slot == nullptr) || !slot->occupied) {
-    return false;
-  }
-
-  OperationSourceEnum opSource = OperationSourceEnum::kUnspecified;
-  switch (type) {
-    case CredentialTypeEnum::kPin:
-    case CredentialTypeEnum::kProgrammingPIN:
-      opSource = OperationSourceEnum::kKeypad;
-      break;
-    case CredentialTypeEnum::kRfid:
-      opSource = OperationSourceEnum::kRfid;
-      break;
-    case CredentialTypeEnum::kFingerprint:
-    case CredentialTypeEnum::kFingerVein:
-    case CredentialTypeEnum::kFace:
-      opSource = OperationSourceEnum::kBiometric;
-      break;
-    default:
-      break;
-  }
-
-  uint16_t foundUserIndex = this->FindUserForCredential(type, index);
-  Nullable<uint16_t> userIndex = (foundUserIndex == 0) ? Nullable<uint16_t>() : Nullable<uint16_t>(foundUserIndex);
-
-  CredentialStructType credential;
-  credential.credentialType = type;
-  credential.credentialIndex = index;
-  List<const CredentialStructType> credentialList(&credential, 1);
-
-  return this->SetLockState(lock_state_t::UNLOCKED, opSource, userIndex, Nullable<List<const CredentialStructType> >(credentialList));
-}
-
-void DeviceDoorLock::SetCredentialChangedCallback(void (*credential_changed_cb)(CredentialTypeEnum type, uint16_t index))
-{
-  this->credential_changed_cb = credential_changed_cb;
+  (void)credential_index;
+  (void)creator;
+  (void)modifier;
+  (void)credential_status;
+  (void)credential_type;
+  (void)credential_data;
+  return false;
 }
 
 uint32_t DeviceDoorLock::GetDoorLockClusterFeatureMap()
 {
   return this->door_lock_cluster_feature_map;
-}
-
-bool DeviceDoorLock::HasFeature(Feature feature) const
-{
-  return (this->door_lock_cluster_feature_map & static_cast<uint32_t>(feature)) != 0;
 }
 
 uint16_t DeviceDoorLock::GetDoorLockClusterRevision()
@@ -363,33 +173,6 @@ CHIP_ERROR DeviceDoorLock::HandleReadEmberAfAttribute(ClusterId clusterId,
   } else if ((attributeId == SupportedOperatingModes::Id) && (maxReadLength == 2)) {
     uint16_t supported_operating_modes = this->supported_operating_modes;
     memcpy(buffer, &supported_operating_modes, sizeof(supported_operating_modes));
-  } else if ((attributeId == NumberOfTotalUsersSupported::Id) && (maxReadLength == 2)) {
-    uint16_t number_of_total_users_supported = kMaxUsers;
-    memcpy(buffer, &number_of_total_users_supported, sizeof(number_of_total_users_supported));
-  } else if ((attributeId == NumberOfPINUsersSupported::Id) && (maxReadLength == 2)) {
-    uint16_t number_of_pin_users_supported = kMaxUsers;
-    memcpy(buffer, &number_of_pin_users_supported, sizeof(number_of_pin_users_supported));
-  } else if ((attributeId == NumberOfRFIDUsersSupported::Id) && (maxReadLength == 2)) {
-    uint16_t number_of_rfid_users_supported = kMaxUsers;
-    memcpy(buffer, &number_of_rfid_users_supported, sizeof(number_of_rfid_users_supported));
-  } else if ((attributeId == NumberOfCredentialsSupportedPerUser::Id) && (maxReadLength == 1)) {
-    uint8_t number_of_credentials_supported_per_user = kMaxCredentialsPerUser;
-    memcpy(buffer, &number_of_credentials_supported_per_user, sizeof(number_of_credentials_supported_per_user));
-  } else if ((attributeId == MaxPINCodeLength::Id) && (maxReadLength == 1)) {
-    uint8_t max_pin_code_length = this->max_pin_code_length;
-    memcpy(buffer, &max_pin_code_length, sizeof(max_pin_code_length));
-  } else if ((attributeId == MinPINCodeLength::Id) && (maxReadLength == 1)) {
-    uint8_t min_pin_code_length = this->min_pin_code_length;
-    memcpy(buffer, &min_pin_code_length, sizeof(min_pin_code_length));
-  } else if ((attributeId == MaxRFIDCodeLength::Id) && (maxReadLength == 1)) {
-    uint8_t max_rfid_code_length = this->max_rfid_code_length;
-    memcpy(buffer, &max_rfid_code_length, sizeof(max_rfid_code_length));
-  } else if ((attributeId == MinRFIDCodeLength::Id) && (maxReadLength == 1)) {
-    uint8_t min_rfid_code_length = this->min_rfid_code_length;
-    memcpy(buffer, &min_rfid_code_length, sizeof(min_rfid_code_length));
-  } else if ((attributeId == CredentialRulesSupport::Id) && (maxReadLength == 1)) {
-    uint8_t credential_rules_support = this->credential_rules_support;
-    memcpy(buffer, &credential_rules_support, sizeof(credential_rules_support));
   } else if ((attributeId == FeatureMap::Id) && (maxReadLength == 4)) {
     uint32_t featureMap = this->GetDoorLockClusterFeatureMap();
     memcpy(buffer, &featureMap, sizeof(featureMap));

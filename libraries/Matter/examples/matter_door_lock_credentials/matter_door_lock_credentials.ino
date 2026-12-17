@@ -2,20 +2,21 @@
    Matter door lock with PIN/RFID credentials example
 
    The example demonstrates how to use the Arduino Matter API to build a door lock that supports
-   PIN and RFID credentials and Matter's User (USR) management, on top of the basic
-   matter_door_lock example.
+   PIN and RFID credentials with a user database, using the MatterDoorLockSecure class.
 
-   - A Matter controller (Home Assistant, Apple Home, ...) can provision PIN codes or RFID/NFC
-     tags through its native "add code"/"add tag" UI, using the standard SetUser/SetCredential
-     commands. A keypad PIN sent along with a LockDoor/UnlockDoor command is validated against
-     those credentials automatically, and reported back to the controller with the matching
-     CredentialType/CredentialIndex.
-   - The sketch can also provision a credential locally with set_credential(), e.g. to have a
-     default PIN available on first boot.
-   - Because this core does not include an NFC/RFID reader driver, presenting a physical RFID tag
-     is simulated here over Serial: type the digits printed as the tag's "UID" to simulate a scan.
-     On real hardware, replace read_simulated_rfid_uid() with code that reads the tag's UID from
-     an NFC/RFID reader wired over Wire (I2C), then call report_credential_unlock() the same way.
+   - A Matter controller can add, change or remove users, PIN codes and RFID tags with the
+     standard Door Lock user/credential commands.
+   - The sketch requires a PIN code for remote lock/unlock - controllers like Home Assistant then
+     ask for it, and the door lock checks it against the provisioned PIN codes.
+   - The sketch provisions a default PIN code and RFID tag on boot with set_pin_code() and
+     set_rfid_code().
+   - As this example has no RFID reader, presenting the RFID tag is simulated over Serial: type
+     'deadbeef' and press enter. On real hardware, read the tag's UID from an RFID/NFC reader,
+     match it against your tags and call report_rfid_unlock() the same way.
+
+   Credentials are stored in RAM only: all of them - including the ones added by a controller -
+   are lost on reboot. Persist them (e.g. with the EEPROM library from the credential changed
+   callback) and provision them again in setup() if they have to be kept.
 
    The device has to be commissioned to a Matter hub first.
 
@@ -25,31 +26,35 @@
    - xG24 Explorer Kit
    - xG24 Dev Kit
    - Seeed Studio XIAO MG24 (Sense)
+
+   Author: Ludovic Boué
  */
 #include <Matter.h>
-#include <MatterDoorLock.h>
+#include <MatterDoorLockSecure.h>
 
-MatterDoorLock matter_door_lock;
+MatterDoorLockSecure matter_door_lock;
 
-using CredentialTypeEnum = MatterDoorLock::CredentialTypeEnum;
+// Example credentials provisioned on boot - change them before using the sketch on a real lock
+const char* default_pin_code = "1234";
+const char* default_rfid_code = "deadbeef";
 
-// Default PIN provisioned locally at boot - credential index 1
-static const uint8_t default_pin[] = { '1', '2', '3', '4' };
-// Placeholder RFID tag UID provisioned locally at boot - credential index 1
-static const uint8_t default_rfid_uid[] = { 0xDE, 0xAD, 0xBE, 0xEF };
-
-void on_credential_changed(CredentialTypeEnum type, uint16_t index);
-void read_simulated_rfid_uid();
+void on_credential_changed(MatterDoorLockSecure::CredentialTypeEnum type, uint16_t index);
+void read_simulated_rfid_tag();
 
 void setup()
 {
   Serial.begin(115200);
+  Matter.set_product_name("Matter door lock");
   Matter.begin();
-  matter_door_lock.setFeatures({ MatterDoorLock::Feature::kPinCredential,
-                                 MatterDoorLock::Feature::kRfidCredential,
-                                 MatterDoorLock::Feature::kUser });
-  matter_door_lock.begin();
+
+  // Select the Door Lock features before begin() - all three are enabled by default
+  matter_door_lock.enable_pin_code();
+  matter_door_lock.enable_rfid_credential();
+  matter_door_lock.enable_user_database();
+  // Controllers have to send a valid PIN code with remote lock/unlock commands
+  matter_door_lock.set_require_pin_for_remote_operation(true);
   matter_door_lock.set_credential_changed_callback(on_credential_changed);
+  matter_door_lock.begin();
 
   Serial.println("Matter door lock with PIN/RFID credentials");
 
@@ -75,11 +80,14 @@ void setup()
   }
   Serial.println("Matter device is now online");
 
-  // Provision a default PIN and RFID tag - a controller can still add more (or clear these) later
-  matter_door_lock.set_credential(CredentialTypeEnum::kPin, 1, default_pin, sizeof(default_pin));
-  matter_door_lock.set_credential(CredentialTypeEnum::kRfid, 1, default_rfid_uid, sizeof(default_rfid_uid));
-  Serial.println("Default PIN '1234' and RFID tag DE:AD:BE:EF provisioned");
-  Serial.println("Type 'deadbeef' and press enter to simulate presenting that RFID tag");
+  // Provision the default credentials at index 1 - each one gets its own user ("PIN 1", "RFID 1")
+  if (matter_door_lock.set_pin_code(default_pin_code)) {
+    Serial.printf("PIN code '%s' provisioned\n", default_pin_code);
+  }
+  if (matter_door_lock.set_rfid_code(default_rfid_code)) {
+    Serial.printf("RFID tag '%s' provisioned\n", default_rfid_code);
+  }
+  Serial.printf("Type '%s' and press enter to simulate presenting the RFID tag\n", default_rfid_code);
 }
 
 void loop()
@@ -91,34 +99,35 @@ void loop()
     Serial.println(locked ? "Locked" : "Unlocked");
   }
 
-  read_simulated_rfid_uid();
+  read_simulated_rfid_tag();
 }
 
-// Called whenever a credential is provisioned or cleared, whether by a Matter controller or by
-// this sketch's own set_credential()/clear_credential() calls.
-void on_credential_changed(CredentialTypeEnum type, uint16_t index)
+// Called whenever a credential is provisioned or cleared, by a controller or by the sketch.
+// It runs with the Matter stack locked: keep it short and don't call the door lock's functions here.
+void on_credential_changed(MatterDoorLockSecure::CredentialTypeEnum type, uint16_t index)
 {
-  Serial.printf("Credential changed: type=%d index=%d\n", (int)type, index);
+  Serial.printf("Credential changed: %s %u\n",
+                (type == MatterDoorLockSecure::CredentialTypeEnum::kPin) ? "PIN" : "RFID", index);
 }
 
-// Reads a simulated RFID UID typed over Serial (e.g. "deadbeef") and, if it matches the
-// provisioned tag, reports it as a physical credential presentation - unlocking the door and
-// letting the controller see which credential authorized it.
-//
-// On real hardware, replace this with code that reads the UID from an NFC/RFID reader wired over
-// Wire (I2C), compares it against what was provisioned, and calls report_credential_unlock() with
-// the matching credential index the same way.
-void read_simulated_rfid_uid()
+// Reads a simulated RFID tag UID typed over Serial and unlocks the door if it matches the
+// provisioned tag - controllers see which credential and user unlocked it
+void read_simulated_rfid_tag()
 {
   if (!Serial.available()) {
     return;
   }
   String line = Serial.readStringUntil('\n');
   line.trim();
-  if (line.equalsIgnoreCase("deadbeef")) {
-    Serial.println("Simulated RFID tag matched provisioned credential - unlocking");
-    matter_door_lock.report_credential_unlock(CredentialTypeEnum::kRfid, 1);
-  } else if (line.length() > 0) {
-    Serial.println("Simulated RFID tag not recognized");
+  if (line.length() == 0) {
+    return;
+  }
+  if (line.equalsIgnoreCase(default_rfid_code)) {
+    Serial.println("RFID tag recognized - unlocking");
+    if (!matter_door_lock.report_rfid_unlock(1)) {
+      Serial.println("RFID unlock rejected");
+    }
+  } else {
+    Serial.println("RFID tag not recognized");
   }
 }

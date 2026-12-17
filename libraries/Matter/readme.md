@@ -261,42 +261,76 @@ Class for creating and controlling a Matter Contact Sensor appliance.
 
 ```void toggle();```
 
-Door locks can also use PIN and RFID credentials. The
+## class MatterDoorLockSecure
+
+Class for creating a Matter Door Lock appliance with PIN and RFID credentials and a user database.
+It has all the functions of `MatterDoorLock`. Controllers can manage its users and credentials with the
+standard Door Lock commands, and send a PIN code with the lock/unlock commands. The
 [`matter_door_lock_credentials`](examples/matter_door_lock_credentials/matter_door_lock_credentials.ino)
-example demonstrates local provisioning, credential changes from a Matter controller, and
-reporting an RFID credential unlock.
+example shows how to use it.
 
-```bool set_credential(CredentialTypeEnum type, uint16_t index, const uint8_t *credential, size_t length);```
+Credentials are stored in RAM only: all of them - including the ones added by a controller - are lost on
+reboot. Persist them and provision them again on boot if they have to be kept. Up to 10 users, 10 PIN codes
+(4-8 digits) and 10 RFID tags (4-20 bytes) can be stored, with up to 2 credentials per user.
 
-Adds or replaces a credential at the specified index.
+```bool enable_pin_code();```
 
-```bool clear_credential(CredentialTypeEnum type, uint16_t index);```
+```bool enable_rfid_credential();```
 
-Removes the credential at the specified index.
+```bool enable_user_database();```
 
-```void report_credential_unlock(CredentialTypeEnum type, uint16_t index);```
-
-Reports that a physical credential was presented and unlocks the door. The example simulates an
-RFID reader through the Serial Monitor by accepting `deadbeef`, which matches the demonstration
-UID `DE:AD:BE:EF`. Replace the example PIN `1234` and RFID UID before using this on real hardware.
+Enable the PIN code, RFID and user database features - call them before `begin()`. All three are enabled if
+none of them is called. A PIN code sent by a controller can only be verified with the user database enabled.
 
 ```bool setFeatures(uint32_t feature_map);```
 
 ```bool setFeatures(std::initializer_list<Feature> features);```
 
-Selects the Door Lock features before calling `begin()`. The supported features are
-`MatterDoorLock::Feature::kPinCredential`, `MatterDoorLock::Feature::kRfidCredential`, and
-`MatterDoorLock::Feature::kUser`. The default is to enable all three. For example:
+Select the features at once before `begin()`, e.g.
+`setFeatures({ MatterDoorLockSecure::Feature::kPinCredential, MatterDoorLockSecure::Feature::kUser })`.
+Return `false` if called after `begin()` or with an unsupported feature. The Door Lock cluster only gets the
+attributes and commands the selected features require.
 
-```cpp
-matter_door_lock.setFeatures({ MatterDoorLock::Feature::kPinCredential,
-                               MatterDoorLock::Feature::kRfidCredential });
-matter_door_lock.begin();
-```
+```bool set_pin_code(const String& pin_code, uint16_t index = 1);```
 
-The list can contain one or more features. `setFeatures()` returns `false` if called after `begin()`
-or if unsupported feature bits are provided. Disabled PIN, RFID, and User operations are rejected
-by the device.
+```bool set_rfid_code(const String& rfid_code, uint16_t index = 1);```
+
+Provision a PIN code (decimal digits, e.g. `"1234"`) or an RFID tag UID (hexadecimal, e.g. `"deadbeef"`) at
+the given index. Return `false` if the value is invalid. With the user database enabled, each credential
+provisioned from the sketch gets its own user (e.g. "PIN 1").
+
+```bool clear_pin_code(uint16_t index = 1);```
+
+```bool clear_rfid_code(uint16_t index = 1);```
+
+Clear a PIN code or RFID tag - and the user it belonged to if it was its last credential.
+
+```bool set_credential(CredentialTypeEnum type, uint16_t index, const uint8_t* data, uint8_t len);```
+
+```bool clear_credential(CredentialTypeEnum type, uint16_t index);```
+
+Provision or clear a credential from raw bytes - `CredentialTypeEnum::kPin` or `CredentialTypeEnum::kRfid`.
+
+```bool report_pin_unlock(uint16_t index = 1);```
+
+```bool report_rfid_unlock(uint16_t index = 1);```
+
+```bool report_credential_unlock(CredentialTypeEnum type, uint16_t index);```
+
+Report that a credential presented locally (e.g. a tag scanned by an RFID reader and matched by the sketch)
+unlocked the door. The door is unlocked and controllers are told which credential and user unlocked it.
+
+```void set_require_pin_for_remote_operation(bool require_pin);```
+
+```bool get_require_pin_for_remote_operation();```
+
+Set whether controllers have to send a valid PIN code with the lock/unlock commands. Controllers like Home
+Assistant only ask for a PIN code when it is required.
+
+```void set_credential_changed_callback(void (*credential_changed_cb)(CredentialTypeEnum type, uint16_t index));```
+
+Set a callback called whenever a credential is provisioned or cleared, by a controller or by the sketch. It
+runs with the Matter stack locked: keep it short and don't call the functions of the door lock from it.
 
 ## Selecting Matter features from a sketch
 
@@ -307,6 +341,8 @@ initialization method. For example:
 MatterLightbulb lightbulb;             // On/Off
 MatterDimmableLightbulb dimmable;      // On/Off + dimming
 MatterColorLightbulb color;            // On/Off + dimming + color
+MatterDoorLock lock;                   // Lock/unlock
+MatterDoorLockSecure secure_lock;      // Lock/unlock + PIN/RFID credentials and users
 ```
 
 Some appliances also provide specialized initialization methods, such as

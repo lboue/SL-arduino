@@ -230,35 +230,36 @@ void MatterWindowCoveringPluginServerInitCallback()
   ;
 }
 
-// Validates an optional keypad PIN against the stored credentials and, on a match, reports the
-// lock/unlock operation through the rich SetLockState() overload so a LockOperation event with
-// credential attribution is emitted. Falls back to a plain state update when no PIN is presented,
-// matching the previous behavior.
+// Handles a LockDoor/UnlockDoor command. The Door Lock server has already checked the PIN code against
+// the users' credentials (if one was sent or is required) - this applies the new state and reports the
+// operation as a remote one, with the PIN credential that authorized it, through a LockOperation event.
 static bool HandleDoorLockCommand(DeviceDoorLock* door_lock_device,
                                   DeviceDoorLock::lock_state_t state,
+                                  const Nullable<chip::FabricIndex>& fabricIdx,
+                                  const Nullable<chip::NodeId>& nodeId,
                                   const Optional<chip::ByteSpan>& pinCode,
                                   DoorLock::OperationErrorEnum& err)
 {
+  Nullable<uint16_t> userIndexNullable;
+  Nullable<List<const CredentialStruct> > credentials;
+  CredentialStruct credential;
+
   if (pinCode.HasValue()) {
     uint16_t userIndex = 0;
     uint16_t credentialIndex = 0;
-    if (!door_lock_device->ValidatePIN(pinCode.Value(), userIndex, credentialIndex)) {
+    if (!door_lock_device->FindPinCredential(pinCode.Value(), userIndex, credentialIndex)) {
       err = DoorLock::OperationErrorEnum::kInvalidCredential;
       return false;
     }
-
-    Nullable<uint16_t> userIndexNullable = (userIndex == 0) ? Nullable<uint16_t>() : Nullable<uint16_t>(userIndex);
-    CredentialStruct credential;
+    if (userIndex != 0) {
+      userIndexNullable.SetNonNull(userIndex);
+    }
     credential.credentialType = CredentialTypeEnum::kPin;
     credential.credentialIndex = credentialIndex;
-    List<const CredentialStruct> credentialList(&credential, 1);
-
-    return door_lock_device->SetLockState(state, OperationSourceEnum::kKeypad, userIndexNullable,
-                                          Nullable<List<const CredentialStruct> >(credentialList));
+    credentials.SetNonNull(List<const CredentialStruct>(&credential, 1));
   }
 
-  door_lock_device->SetLockState(state);
-  return true;
+  return door_lock_device->SetLockState(state, OperationSourceEnum::kRemote, userIndexNullable, credentials, fabricIdx, nodeId);
 }
 
 bool emberAfPluginDoorLockOnDoorLockCommand(chip::EndpointId endpointId,
@@ -273,7 +274,7 @@ bool emberAfPluginDoorLockOnDoorLockCommand(chip::EndpointId endpointId,
     return false;
   }
   if (dev->GetDeviceType() == Device::device_type_t::kDeviceType_DoorLock) {
-    return HandleDoorLockCommand(static_cast<DeviceDoorLock*>(dev), DeviceDoorLock::lock_state_t::LOCKED, pinCode, err);
+    return HandleDoorLockCommand(static_cast<DeviceDoorLock*>(dev), DeviceDoorLock::lock_state_t::LOCKED, fabricIdx, nodeId, pinCode, err);
   }
   return false;
 }
@@ -290,7 +291,7 @@ bool emberAfPluginDoorLockOnDoorUnlockCommand(chip::EndpointId endpointId,
     return false;
   }
   if (dev->GetDeviceType() == Device::device_type_t::kDeviceType_DoorLock) {
-    return HandleDoorLockCommand(static_cast<DeviceDoorLock*>(dev), DeviceDoorLock::lock_state_t::UNLOCKED, pinCode, err);
+    return HandleDoorLockCommand(static_cast<DeviceDoorLock*>(dev), DeviceDoorLock::lock_state_t::UNLOCKED, fabricIdx, nodeId, pinCode, err);
   }
   return false;
 }
